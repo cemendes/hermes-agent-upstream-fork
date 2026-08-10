@@ -2892,6 +2892,12 @@ DEFAULT_SPAWN_FAILURE_LIMIT = DEFAULT_FAILURE_LIMIT
 # and rotates on spawn if the file is larger than this at spawn time.
 DEFAULT_LOG_ROTATE_BYTES = 2 * 1024 * 1024   # 2 MiB
 
+# Max bytes of worker log to append to crash error messages in
+# ``detect_crashed_workers``.  Kept small enough to not bloat the DB
+# (``last_failure_error`` is capped at 500 chars elsewhere) while still
+# capturing the last few API error messages that explain the real failure.
+_MAX_CRASH_LOG_TAIL_BYTES: int = 2048
+
 
 @dataclass
 class DispatchResult:
@@ -3289,7 +3295,11 @@ def set_max_runtime(
     return cur.rowcount == 1
 
 
-def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
+def detect_crashed_workers(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str] = None,
+) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Appends a ``crashed`` event and drops the task back to ``ready``.
@@ -3307,6 +3317,12 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``kanban_complete`` / ``kanban_block``) and trip the circuit breaker
     on the first occurrence — retrying a worker whose CLI keeps
     returning 0 without a terminal transition just loops forever.
+
+    When ``board`` is provided, the last 2 KB of the worker log is
+    appended to every crash error so operators can see the actual
+    failure (rate limit, auth error, segfault) without digging through
+    log files. The log tail is capped at ``_MAX_CRASH_LOG_TAIL_BYTES``
+    (2048) and omitted when the log file doesn't exist or is unreadable.
     """
     crashed: list[str] = []
     # Per-crash details collected inside the main txn, used after it
@@ -3355,12 +3371,30 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 elif kind == "signaled":
                     error_text = f"pid {pid} killed by signal {code}"
                 else:
-                    error_text = f"pid {pid} not alive"
+                    error_text = (
+                        f"pid {pid} not alive — worker disappeared without "
+                        f"a recorded exit status (not in reap registry; "
+                        f"may have been reaped externally or registry entry "
+                        f"evicted after {_RECENT_WORKER_EXIT_TTL_SECONDS}s TTL)"
+                    )
                 event_kind = "crashed"
                 event_payload = {"pid": pid, "claimer": row["claim_lock"]}
                 if code is not None and kind != "unknown":
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
+
+            # Append worker log tail so the error message surfaces the
+            # actual failure (HTTP 429, auth error, segfault, …) rather
+            # than just "pid not alive".  Read inside the txn only for
+            # tasks that will actually be crashed — avoids stat/syscall
+            # overhead for still-alive or foreign-host workers.
+            log_tail = _read_crash_log_tail(row["id"], board=board)
+            if log_tail:
+                error_text = f"{error_text}\n\n--- worker log ---\n{log_tail}"
+                event_payload["log_tail_bytes"] = len(log_tail)
+            # Always include the log path so operators can find the full log.
+            log_path = worker_log_path(row["id"], board=board)
+            event_payload["log_path"] = str(log_path)
 
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
@@ -3735,7 +3769,7 @@ def dispatch_once(
 
     result = DispatchResult()
     result.reclaimed = release_stale_claims(conn)
-    result.crashed = detect_crashed_workers(conn)
+    result.crashed = detect_crashed_workers(conn, board=board)
     # detect_crashed_workers stashes protocol-violation auto-blocks on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.
@@ -4653,6 +4687,21 @@ def read_worker_log(
         return data.decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+def _read_crash_log_tail(
+    task_id: str, *, board: Optional[str] = None,
+) -> Optional[str]:
+    """Return the last ``_MAX_CRASH_LOG_TAIL_BYTES`` of ``task_id``'s worker log.
+
+    Used by ``detect_crashed_workers`` to surface the real failure (rate
+    limit, auth error, OOM, segfault) in crash error messages. Returns
+    ``None`` when the log file doesn't exist or can't be read — crashes
+    from older tasks whose logs were GC'd won't break the detector.
+    """
+    return read_worker_log(
+        task_id, tail_bytes=_MAX_CRASH_LOG_TAIL_BYTES, board=board,
+    )
 
 
 # ---------------------------------------------------------------------------

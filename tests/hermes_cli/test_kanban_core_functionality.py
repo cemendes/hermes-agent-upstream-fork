@@ -4088,3 +4088,92 @@ def test_reclaim_task_clears_failure_counter(kanban_home):
         assert task.status == "ready"
     finally:
         conn.close()
+
+
+def test_detect_crashed_workers_appends_log_tail_to_pid_not_alive(kanban_home):
+    """When a worker log exists for a crashed task, the error message
+    should include the worker log tail so operators can see the real
+    failure (rate limit, auth error, segfault) without digging through
+    log files.
+
+    Regression test: the "pid not alive" message was hiding HTTP 429
+    rate-limit errors, causing operators to repeatedly unblock tasks
+    that would crash again on the same provider limit.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="rate-limited", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999996
+        kb._set_worker_pid(conn, tid, fake_pid)
+
+        # Write a fake worker log that looks like a rate-limit failure.
+        log_path = kb.worker_log_path(tid)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "Query: work kanban task t_999999\n"
+            "Initializing agent...\n"
+            "⚠️  API call failed (attempt 1/3): RateLimitError [HTTP 429]\n"
+            "   📝 Error: HTTP 429: Weekly usage limit reached.\n"
+            "   💀 Final error: HTTP 429: Weekly usage limit reached.\n"
+        )
+
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda p: False
+        try:
+            result = kb.detect_crashed_workers(conn)
+        finally:
+            _kb._pid_alive = original_alive
+
+        assert tid in result, "task should be detected as crashed"
+
+        task = kb.get_task(conn, tid)
+        assert task.last_failure_error is not None
+        assert "HTTP 429" in task.last_failure_error, (
+            f"expected rate-limit error in crash message, got: "
+            f"{task.last_failure_error!r}"
+        )
+        assert "RateLimitError" in task.last_failure_error
+        assert "Weekly usage limit" in task.last_failure_error
+    finally:
+        conn.close()
+        # Clean up the synthetic log.
+        log_path = kb.worker_log_path(tid)
+        if log_path.exists():
+            log_path.unlink()
+
+
+def test_detect_crashed_workers_log_tail_no_log_file(kanban_home):
+    """When no worker log exists (task was GC'd, never spawned, etc.),
+    crash detection should still work — just without the log tail."""
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="no-log", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999995
+        kb._set_worker_pid(conn, tid, fake_pid)
+
+        # No log file written — simulate an old task whose logs were GC'd.
+
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda p: False
+        try:
+            result = kb.detect_crashed_workers(conn)
+        finally:
+            _kb._pid_alive = original_alive
+
+        assert tid in result, "should still detect crash without log file"
+        task = kb.get_task(conn, tid)
+        assert task.last_failure_error is not None
+        assert "pid 999995 not alive" in task.last_failure_error
+        assert "--- worker log ---" not in task.last_failure_error, (
+            "should not append log header when no log file exists"
+        )
+    finally:
+        conn.close()
