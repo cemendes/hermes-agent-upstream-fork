@@ -3567,7 +3567,7 @@ def detect_crashed_workers(
     # Keeps the public return type (``list[str]``) stable for direct callers
     # and tests that destructure the result; ``dispatch_once`` reads this
     # side-channel attribute to populate ``DispatchResult.auto_blocked``.
-    detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
+    setattr(detect_crashed_workers, "_last_auto_blocked", auto_blocked)
     return crashed
 
 
