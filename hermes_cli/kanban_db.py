@@ -2892,6 +2892,110 @@ DEFAULT_SPAWN_FAILURE_LIMIT = DEFAULT_FAILURE_LIMIT
 # and rotates on spawn if the file is larger than this at spawn time.
 DEFAULT_LOG_ROTATE_BYTES = 2 * 1024 * 1024   # 2 MiB
 
+# Max bytes of worker log to append to crash error messages in
+# ``detect_crashed_workers``.  Kept small enough to not bloat the DB
+# (``last_failure_error`` is capped at 500 chars elsewhere) while still
+# capturing the last few API error messages that explain the real failure.
+_MAX_CRASH_LOG_TAIL_BYTES: int = 2048
+_MAX_OPERATOR_ERROR_CHARS: int = 500
+
+
+def _truncate_operator_error(error: str) -> str:
+    """Bound a generic operator-facing error while retaining both ends."""
+    if len(error) <= _MAX_OPERATOR_ERROR_CHARS:
+        return error
+    marker = "\n... [truncated] ...\n"
+    head_chars = 320
+    tail_chars = _MAX_OPERATOR_ERROR_CHARS - head_chars - len(marker)
+    return error[:head_chars] + marker + error[-tail_chars:]
+
+
+def _elide_middle(value: str, limit: int) -> str:
+    """Fit ``value`` while making truncation explicit and preserving its ends."""
+    if len(value) <= limit:
+        return value
+    if limit <= 3:
+        return value[-limit:]
+    left = (limit - 3) // 2
+    right = limit - 3 - left
+    return value[:left] + "..." + value[-right:]
+
+
+def _format_crash_operator_error(
+    summary: str, log_path: Optional[Path], log_tail: Optional[str],
+) -> str:
+    """Build bounded crash context with explicit fields, not a blind slice."""
+    tail_context = ""
+    if log_tail:
+        lines = [line for line in log_tail.splitlines() if line.strip()]
+        if lines:
+            tail_context = "\n".join(lines[-3:])
+    path_text = str(log_path) if log_path is not None else ""
+    if not path_text and not tail_context:
+        return _truncate_operator_error(summary)
+    if path_text and not tail_context:
+        label = "\nworker log: "
+        if len(summary) + len(label) + len(path_text) <= _MAX_OPERATOR_ERROR_CHARS:
+            return summary + label + path_text
+        summary_text = _elide_middle(summary, 240)
+        path_budget = _MAX_OPERATOR_ERROR_CHARS - len(summary_text) - len(label)
+        return summary_text + label + _elide_middle(path_text, path_budget)
+    if tail_context and not path_text:
+        label = "\nlog tail: "
+        summary_text = _elide_middle(summary, 160)
+        tail_budget = _MAX_OPERATOR_ERROR_CHARS - len(summary_text) - len(label)
+        return summary_text + label + _elide_middle(tail_context, tail_budget)
+
+    labels = "\nworker log: \nlog tail: "
+    # Preserve the complete common-case path and recent diagnostic lines. If
+    # unusually long values cannot coexist under the DB/UI bound, elide each
+    # explicitly rather than dropping either field in an arbitrary slice.
+    summary_text = _elide_middle(summary, 80)
+    budget = _MAX_OPERATOR_ERROR_CHARS - len(summary_text) - len(labels)
+    if path_text and tail_context:
+        if len(path_text) + len(tail_context) > budget:
+            path_budget = min(len(path_text), max(100, min(220, budget // 2)))
+            tail_budget = budget - path_budget
+            if tail_budget < 100:
+                tail_budget = 100
+                path_budget = budget - tail_budget
+            path_text = _elide_middle(path_text, path_budget)
+            tail_context = _elide_middle(tail_context, tail_budget)
+    elif path_text:
+        path_text = _elide_middle(path_text, budget)
+    else:
+        tail_context = _elide_middle(tail_context, budget)
+    return (
+        f"{summary_text}\nworker log: {path_text}"
+        f"\nlog tail: {tail_context}"
+    )
+
+
+def _board_for_connection(conn: sqlite3.Connection) -> Optional[str]:
+    """Infer the board backing ``conn`` without consulting active-board state."""
+    row = conn.execute("PRAGMA database_list").fetchone()
+    if row is None or not row[2]:
+        return None
+    db_path = Path(row[2]).resolve()
+    if db_path == (kanban_home() / "kanban.db").resolve():
+        return "default"
+    try:
+        relative = db_path.relative_to(boards_root().resolve())
+    except ValueError:
+        return None
+    if len(relative.parts) == 2 and relative.parts[1] == "kanban.db":
+        raw_slug = relative.parts[0]
+        try:
+            canonical_slug = _normalize_board_slug(raw_slug)
+        except (TypeError, ValueError):
+            return None
+        if canonical_slug is None or canonical_slug != raw_slug:
+            return None
+        expected_db = (boards_root() / canonical_slug / "kanban.db").resolve()
+        if db_path == expected_db:
+            return canonical_slug
+    return None
+
 
 @dataclass
 class DispatchResult:
@@ -3289,7 +3393,11 @@ def set_max_runtime(
     return cur.rowcount == 1
 
 
-def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
+def detect_crashed_workers(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str] = None,
+) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Appends a ``crashed`` event and drops the task back to ``ready``.
@@ -3307,15 +3415,31 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``kanban_complete`` / ``kanban_block``) and trip the circuit breaker
     on the first occurrence — retrying a worker whose CLI keeps
     returning 0 without a terminal transition just loops forever.
+
+    When ``board`` is provided, the last 2 KB of the worker log is
+    appended to every crash error so operators can see the actual
+    failure (rate limit, auth error, segfault) without digging through
+    log files. The log tail is capped at ``_MAX_CRASH_LOG_TAIL_BYTES``
+    (2048) and omitted when the log file doesn't exist or is unreadable.
     """
     crashed: list[str] = []
+    # Bind filesystem access to the DB connection, not mutable active-board
+    # state. An explicit board is accepted only when it matches the canonical
+    # DB path; custom/unmappable DBs omit logs rather than risking disclosure.
+    connection_board = _board_for_connection(conn)
+    requested_board = _normalize_board_slug(board) if board is not None else None
+    log_board = (
+        connection_board
+        if requested_board is None or requested_board == connection_board
+        else None
+    )
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
     # clean-exit-but-still-running case so we can trip the breaker
     # immediately instead of incrementing by 1.
-    crash_details: list[tuple[str, int, str, bool, str]] = []
-    # (task_id, pid, claimer, protocol_violation, error_text)
+    crash_details: list[tuple[str, int, str, bool, str, str]] = []
+    # (task_id, pid, claimer, protocol_violation, full_error, operator_error)
     with write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock FROM tasks "
@@ -3355,12 +3479,41 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 elif kind == "signaled":
                     error_text = f"pid {pid} killed by signal {code}"
                 else:
-                    error_text = f"pid {pid} not alive"
+                    error_text = (
+                        f"pid {pid} not alive — worker disappeared without "
+                        f"a recorded exit status (not in reap registry; "
+                        f"may have been reaped externally or registry entry "
+                        f"evicted after {_RECENT_WORKER_EXIT_TTL_SECONDS}s TTL)"
+                    )
                 event_kind = "crashed"
                 event_payload = {"pid": pid, "claimer": row["claim_lock"]}
                 if code is not None and kind != "unknown":
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
+
+            # Append worker log tail so the error message surfaces the
+            # actual failure (HTTP 429, auth error, segfault, …) rather
+            # than just "pid not alive".  Read inside the txn only for
+            # tasks that will actually be crashed — avoids stat/syscall
+            # overhead for still-alive or foreign-host workers.
+            error_summary = error_text
+            log_tail = (
+                _read_crash_log_tail(row["id"], board=log_board)
+                if log_board is not None else None
+            )
+            log_path = (
+                worker_log_path(row["id"], board=log_board)
+                if log_board is not None else None
+            )
+            if log_path is not None:
+                error_text = f"{error_text}\nworker log: {log_path}"
+                event_payload["log_path"] = str(log_path)
+            if log_tail:
+                error_text = f"{error_text}\n\n--- worker log ---\n{log_tail}"
+                event_payload["log_tail_bytes"] = len(log_tail.encode("utf-8"))
+            operator_error = _format_crash_operator_error(
+                error_summary, log_path, log_tail,
+            )
 
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
@@ -3383,7 +3536,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 crashed.append(row["id"])
                 crash_details.append(
                     (row["id"], pid, row["claim_lock"],
-                     protocol_violation, error_text)
+                     protocol_violation, error_text, operator_error)
                 )
     # Outside the main txn: increment the unified failure counter for
     # each crashed task. If the breaker trips, the task transitions
@@ -3396,7 +3549,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # human with a clear reason than to loop ``DEFAULT_FAILURE_LIMIT``
     # times first.
     auto_blocked: list[str] = []
-    for tid, pid, claimer, protocol_violation, error_text in crash_details:
+    for (tid, pid, claimer, protocol_violation, error_text,
+         operator_error) in crash_details:
         tripped = _record_task_failure(
             conn, tid,
             error=error_text,
@@ -3405,6 +3559,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             release_claim=False,
             end_run=False,
             event_payload_extra={"pid": pid, "claimer": claimer},
+            operator_error_override=operator_error,
         )
         if tripped:
             auto_blocked.append(tid)
@@ -3412,7 +3567,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # Keeps the public return type (``list[str]``) stable for direct callers
     # and tests that destructure the result; ``dispatch_once`` reads this
     # side-channel attribute to populate ``DispatchResult.auto_blocked``.
-    detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
+    setattr(detect_crashed_workers, "_last_auto_blocked", auto_blocked)
     return crashed
 
 
@@ -3426,6 +3581,7 @@ def _record_task_failure(
     release_claim: bool = False,
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
+    operator_error_override: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome (spawn_failed / crashed / timed_out)
     and maybe trip the circuit breaker.
@@ -3461,6 +3617,11 @@ def _record_task_failure(
          value from ``kanban.failure_limit``; tests pass fixed values)
       3. ``DEFAULT_FAILURE_LIMIT``
     """
+    operator_error = (
+        operator_error_override
+        if operator_error_override is not None
+        else _truncate_operator_error(error)
+    )
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     blocked = False
@@ -3495,7 +3656,7 @@ def _record_task_failure(
                     "claim_expires = NULL, worker_pid = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status IN ('running', 'ready')",
-                    (failures, error[:500], task_id),
+                    (failures, operator_error, task_id),
                 )
             else:
                 # Timeout/crash path: task is already at ``ready``
@@ -3505,7 +3666,7 @@ def _record_task_failure(
                     "UPDATE tasks SET status = 'blocked', "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status IN ('ready', 'running')",
-                    (failures, error[:500], task_id),
+                    (failures, operator_error, task_id),
                 )
             run_id = None
             if end_run:
@@ -3513,7 +3674,7 @@ def _record_task_failure(
                 run_id = _end_run(
                     conn, task_id,
                     outcome="gave_up", status="gave_up",
-                    error=error[:500],
+                    error=operator_error,
                     metadata={
                         "failures": failures,
                         "trigger_outcome": outcome,
@@ -3525,7 +3686,7 @@ def _record_task_failure(
                 "failures": failures,
                 "effective_limit": effective_limit,
                 "limit_source": limit_source,
-                "error": error[:500],
+                "error": operator_error,
                 "trigger_outcome": outcome,
             }
             if event_payload_extra:
@@ -3543,7 +3704,7 @@ def _record_task_failure(
                     "claim_expires = NULL, worker_pid = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (failures, error[:500], task_id),
+                    (failures, operator_error, task_id),
                 )
             else:
                 # Timeout/crash path: task is already at ``ready`` via
@@ -3551,19 +3712,19 @@ def _record_task_failure(
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
                     "last_failure_error = ? WHERE id = ?",
-                    (failures, error[:500], task_id),
+                    (failures, operator_error, task_id),
                 )
             if end_run:
                 # Spawn path: close the open run with outcome.
                 run_id = _end_run(
                     conn, task_id,
                     outcome=outcome, status=outcome,
-                    error=error[:500],
+                    error=operator_error,
                     metadata={"failures": failures},
                 )
                 _append_event(
                     conn, task_id, outcome,
-                    {"error": error[:500], "failures": failures},
+                    {"error": operator_error, "failures": failures},
                     run_id=run_id,
                 )
             # Timeout/crash path's caller already emitted its own event.
@@ -3735,7 +3896,7 @@ def dispatch_once(
 
     result = DispatchResult()
     result.reclaimed = release_stale_claims(conn)
-    result.crashed = detect_crashed_workers(conn)
+    result.crashed = detect_crashed_workers(conn, board=board)
     # detect_crashed_workers stashes protocol-violation auto-blocks on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.
@@ -4653,6 +4814,21 @@ def read_worker_log(
         return data.decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+def _read_crash_log_tail(
+    task_id: str, *, board: Optional[str] = None,
+) -> Optional[str]:
+    """Return the last ``_MAX_CRASH_LOG_TAIL_BYTES`` of ``task_id``'s worker log.
+
+    Used by ``detect_crashed_workers`` to surface the real failure (rate
+    limit, auth error, OOM, segfault) in crash error messages. Returns
+    ``None`` when the log file doesn't exist or can't be read — crashes
+    from older tasks whose logs were GC'd won't break the detector.
+    """
+    return read_worker_log(
+        task_id, tail_bytes=_MAX_CRASH_LOG_TAIL_BYTES, board=board,
+    )
 
 
 # ---------------------------------------------------------------------------

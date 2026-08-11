@@ -4088,3 +4088,269 @@ def test_reclaim_task_clears_failure_counter(kanban_home):
         assert task.status == "ready"
     finally:
         conn.close()
+
+
+def test_detect_crashed_workers_appends_log_tail_to_pid_not_alive(kanban_home):
+    """When a worker log exists for a crashed task, the error message
+    should include the worker log tail so operators can see the real
+    failure (rate limit, auth error, segfault) without digging through
+    log files.
+
+    Regression test: the "pid not alive" message was hiding HTTP 429
+    rate-limit errors, causing operators to repeatedly unblock tasks
+    that would crash again on the same provider limit.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="rate-limited", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999996
+        kb._set_worker_pid(conn, tid, fake_pid)
+
+        # Write a fake worker log that looks like a rate-limit failure.
+        log_path = kb.worker_log_path(tid)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "Query: work kanban task t_999999\n"
+            "Initializing agent...\n"
+            "⚠️  API call failed (attempt 1/3): RateLimitError [HTTP 429]\n"
+            "   📝 Error: HTTP 429: Weekly usage limit reached.\n"
+            "   💀 Final error: HTTP 429: Weekly usage limit reached.\n"
+        )
+
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda p: False
+        try:
+            result = kb.detect_crashed_workers(conn)
+        finally:
+            _kb._pid_alive = original_alive
+
+        assert tid in result, "task should be detected as crashed"
+
+        task = kb.get_task(conn, tid)
+        assert task.last_failure_error is not None
+        assert "HTTP 429" in task.last_failure_error, (
+            f"expected rate-limit error in crash message, got: "
+            f"{task.last_failure_error!r}"
+        )
+        assert "RateLimitError" in task.last_failure_error
+        assert "Weekly usage limit" in task.last_failure_error
+    finally:
+        conn.close()
+        # Clean up the synthetic log.
+        log_path = kb.worker_log_path(tid)
+        if log_path.exists():
+            log_path.unlink()
+
+
+def test_detect_crashed_workers_log_tail_no_log_file(kanban_home):
+    """When no worker log exists (task was GC'd, never spawned, etc.),
+    crash detection should still work — just without the log tail."""
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="no-log", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999995
+        kb._set_worker_pid(conn, tid, fake_pid)
+
+        # No log file written — simulate an old task whose logs were GC'd.
+
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda p: False
+        try:
+            result = kb.detect_crashed_workers(conn)
+        finally:
+            _kb._pid_alive = original_alive
+
+        assert tid in result, "should still detect crash without log file"
+        task = kb.get_task(conn, tid)
+        assert task.last_failure_error is not None
+        assert "pid 999995 not alive" in task.last_failure_error
+        assert "--- worker log ---" not in task.last_failure_error, (
+            "should not append log header when no log file exists"
+        )
+    finally:
+        conn.close()
+
+
+def test_detect_crashed_workers_infers_log_board_from_connection(
+    kanban_home, monkeypatch,
+):
+    """Omitting ``board`` must not resolve logs through the active board."""
+    import hermes_cli.kanban_db as _kb
+
+    kb.init_db(board="board-a")
+    kb.init_db(board="board-b")
+    conn = kb.connect(board="board-a")
+    try:
+        tid = kb.create_task(conn, title="board-a task", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        kb._set_worker_pid(conn, tid, 999994)
+
+        a_log = kb.worker_log_path(tid, board="board-a")
+        b_log = kb.worker_log_path(tid, board="board-b")
+        a_log.parent.mkdir(parents=True, exist_ok=True)
+        b_log.parent.mkdir(parents=True, exist_ok=True)
+        a_log.write_text("BOARD_A_PRIVATE_MARKER\n", encoding="utf-8")
+        b_log.write_text("BOARD_B_PRIVATE_MARKER\n", encoding="utf-8")
+        kb.set_current_board("board-b")
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        assert kb.detect_crashed_workers(conn) == [tid]
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.last_failure_error is not None
+        assert "BOARD_A_PRIVATE_MARKER" in task.last_failure_error
+        assert "BOARD_B_PRIVATE_MARKER" not in task.last_failure_error
+        assert str(a_log) in task.last_failure_error
+    finally:
+        conn.close()
+
+
+def test_detect_crashed_workers_operator_error_keeps_path_and_log_end(
+    kanban_home, monkeypatch,
+):
+    """The 500-char operator error must preserve actionable tail context."""
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    log_path = None
+    try:
+        tid = kb.create_task(
+            conn, title="large-log", assignee="worker", max_retries=1,
+        )
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        kb._set_worker_pid(conn, tid, 999993)
+
+        log_path = kb.worker_log_path(tid)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            ("noisy diagnostic context\n" * 200)
+            + "\nFINAL_ACTIONABLE_ERROR: provider quota exhausted\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        assert kb.detect_crashed_workers(conn) == [tid]
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.last_failure_error is not None
+        assert len(task.last_failure_error) <= 500
+        assert str(log_path) in task.last_failure_error
+        assert "FINAL_ACTIONABLE_ERROR: provider quota exhausted" in task.last_failure_error
+
+        run = conn.execute(
+            "SELECT error FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert run is not None
+        run_error = str(run["error"]) if run is not None else ""
+        assert len(run_error) > 500
+        assert "noisy diagnostic context" in run_error
+        assert "FINAL_ACTIONABLE_ERROR: provider quota exhausted" in run_error
+
+        gave_up = [event for event in kb.list_events(conn, tid) if event.kind == "gave_up"]
+        assert len(gave_up) == 1
+        gave_up_error = gave_up[0].payload["error"]
+        assert len(gave_up_error) <= 500
+        assert gave_up_error == task.last_failure_error
+        assert "FINAL_ACTIONABLE_ERROR: provider quota exhausted" in gave_up_error
+    finally:
+        conn.close()
+        if log_path is not None and log_path.exists():
+            log_path.unlink()
+
+
+def test_detect_crashed_workers_custom_db_does_not_trust_explicit_board(
+    kanban_home, monkeypatch,
+):
+    """An unmappable DB must not read logs merely because a slug is passed."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
+    custom_db = kanban_home / "external" / "custom.sqlite3"
+    conn = kb.connect(db_path=custom_db)
+    other_log = None
+    try:
+        tid = kb.create_task(conn, title="custom db task", assignee="worker")
+        host = kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host}:worker:custom")
+        kb._set_worker_pid(conn, tid, 999999)
+
+        other_log = kb.worker_log_path(tid, board="beta")
+        other_log.parent.mkdir(parents=True, exist_ok=True)
+        other_log.write_text("OTHER_BOARD_PRIVATE_MARKER\n", encoding="utf-8")
+
+        assert kb.detect_crashed_workers(conn, board="beta") == [tid]
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.last_failure_error is not None
+        assert "OTHER_BOARD_PRIVATE_MARKER" not in task.last_failure_error
+        assert str(other_log) not in task.last_failure_error
+    finally:
+        conn.close()
+        if other_log is not None and other_log.exists():
+            other_log.unlink()
+
+
+@pytest.mark.parametrize("directory", [" beta ", "BETA", "not.valid"])
+def test_detect_crashed_workers_rejects_noncanonical_board_directory(
+    kanban_home, monkeypatch, directory,
+):
+    """Board inference must not normalize a DB directory into another board."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
+    custom_db = kb.boards_root() / directory / "kanban.db"
+    conn = kb.connect(db_path=custom_db)
+    foreign_log = None
+    try:
+        tid = kb.create_task(conn, title="noncanonical db task", assignee="worker")
+        host = kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host}:worker:noncanonical")
+        kb._set_worker_pid(conn, tid, 999_961)
+
+        foreign_log = kb.worker_log_path(tid, board="beta")
+        foreign_log.parent.mkdir(parents=True, exist_ok=True)
+        foreign_log.write_text(
+            "FOREIGN_NONCANONICAL_BOARD_SECRET\n", encoding="utf-8",
+        )
+
+        assert tid in kb.detect_crashed_workers(conn, board="beta")
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.last_failure_error is not None
+        assert "FOREIGN_NONCANONICAL_BOARD_SECRET" not in task.last_failure_error
+        assert str(foreign_log) not in task.last_failure_error
+    finally:
+        conn.close()
+        if foreign_log is not None and foreign_log.exists():
+            foreign_log.unlink()
+
+
+def test_format_crash_operator_error_preserves_long_path_and_final_line():
+    """Structured formatting must not discard context in a blind middle slice."""
+    import hermes_cli.kanban_db as _kb
+
+    long_path = Path("/tmp") / ("deep-directory-" * 14) / "worker.log"
+    final_line = "FINAL_ACTIONABLE_ERROR: request id=req-123 quota exhausted"
+
+    result = getattr(_kb, "_format_crash_operator_error")(
+        "Worker pid 999 disappeared while task was still running",
+        long_path,
+        "older output\n" + final_line,
+    )
+
+    assert len(result) <= 500
+    assert str(long_path) in result
+    assert final_line in result
