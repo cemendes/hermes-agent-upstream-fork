@@ -3895,8 +3895,14 @@ def dispatch_once(
             pass
 
     result = DispatchResult()
-    result.reclaimed = release_stale_claims(conn)
+    # Crash detection MUST run before release_stale_claims so dead-pid
+    # tasks that also have stale claims are caught as crashes (with
+    # failure-counter increment) rather than silently reclaimed to ready.
+    # Reclaiming first resets status to ready, then detect_crashed_workers
+    # skips non-running tasks — creating a respawn loop where the circuit
+    # breaker never trips because the counter stays at 0.
     result.crashed = detect_crashed_workers(conn, board=board)
+    result.reclaimed = release_stale_claims(conn)
     # detect_crashed_workers stashes protocol-violation auto-blocks on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.

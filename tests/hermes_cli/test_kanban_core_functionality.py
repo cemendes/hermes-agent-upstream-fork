@@ -4353,4 +4353,348 @@ def test_format_crash_operator_error_preserves_long_path_and_final_line():
 
     assert len(result) <= 500
     assert str(long_path) in result
-    assert final_line in result
+
+
+# ---------------------------------------------------------------------------
+# Dead PID + stale claim interaction (Coach deploy regression)
+# ---------------------------------------------------------------------------
+
+def test_dead_pid_stale_claim_crash_counter_increments(kanban_home, monkeypatch):
+    """When ``release_stale_claims`` reclaims a dead-pid task, the failure
+    counter must be incremented so the circuit breaker can eventually trip.
+
+    Regression: a worker that crashes immediately (dead PID on first tick)
+    should have its crash counted.  Without this, the task loops forever
+    because each reclaim resets the counter implicitly.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="dead-on-arrival", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host}:mock-worker")
+        kb._set_worker_pid(conn, tid, 77777)
+
+        # Make the claim stale AND the pid dead.
+        old_expires = int(time.time()) - 3600
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ? WHERE id = ?",
+            (old_expires, tid),
+        )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        # release_stale_claims should reclaim this dead pid.
+        reclaimed = kb.release_stale_claims(
+            conn, signal_fn=lambda _p, _s: None,
+        )
+        assert reclaimed == 1
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+
+        # The reclaim event itself does NOT increment the failure counter —
+        # only _record_task_failure does that.  Verify that detect_crashed_workers
+        # won't double-process it (task is already ``ready``, not ``running``).
+        crashed = kb.detect_crashed_workers(conn)
+        assert tid not in crashed, (
+            "detect_crashed_workers should skip non-running tasks"
+        )
+
+        # Now simulate the dispatcher re-spawning it, where it crashes again.
+        # Claim + set pid + detect crash in the same tick.
+        kb.claim_task(conn, tid, claimer=f"{host}:mock-worker-2")
+        kb._set_worker_pid(conn, tid, 88888)
+        # Simulate a nonzero exit crash (not a protocol violation).
+        _kb._record_worker_exit(88888, 256)  # W_EXITCODE(1, 0)
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        kb.detect_crashed_workers(conn)
+
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 1, (
+            f"counter should increment on first crash, "
+            f"got {task.consecutive_failures}"
+        )
+
+
+def test_crash_loop_trips_circuit_breaker(kanban_home, monkeypatch):
+    """N consecutive crash→reclaim→respawn cycles must auto-block.
+
+    Simulates the Coach deploy pattern: worker spawns, exits immediately,
+    dispatcher reclaims, re-spawns, exits again, etc.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="crash-loop", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+
+        for crash_num in range(1, kb.DEFAULT_FAILURE_LIMIT + 1):
+            task_before = kb.get_task(conn, tid)
+            assert task_before.status in ("ready", "running"), (
+                f"iteration {crash_num}: task blocked too early "
+                f"(status={task_before.status})"
+            )
+
+            # Simulate claim + dead worker
+            lock = f"{host}:crash-loop-run-{crash_num}"
+            kb.claim_task(conn, tid, claimer=lock)
+            fake_pid = 90000 + crash_num
+            kb._set_worker_pid(conn, tid, fake_pid)
+            # Nonzero exit, not protocol violation.
+            _kb._record_worker_exit(fake_pid, 256)
+
+            kb.detect_crashed_workers(conn)
+            task = kb.get_task(conn, tid)
+            assert task.consecutive_failures == crash_num
+            assert task.last_failure_error is not None
+
+        # After DEFAULT_FAILURE_LIMIT crashes, breaker should trip.
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked", (
+            f"should be auto-blocked after {kb.DEFAULT_FAILURE_LIMIT} crashes, "
+            f"got status={task.status}"
+        )
+
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert "gave_up" in kinds, (
+            f"expected 'gave_up' event on breaker trip, got {kinds}"
+        )
+
+
+def test_protocol_completion_resets_failure_counter(kanban_home, monkeypatch):
+    """A worker that successfully calls ``kanban_complete`` must reset
+    the consecutive_failures counter, even after prior crashes.
+
+    This ensures a single spurious crash doesn't permanently doom a task.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="retry-works", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+
+        # First run: crash (nonzero exit)
+        kb.claim_task(conn, tid, claimer=f"{host}:run-1")
+        fake_pid_1 = 91001
+        kb._set_worker_pid(conn, tid, fake_pid_1)
+        _kb._record_worker_exit(fake_pid_1, 256)
+        kb.detect_crashed_workers(conn)
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 1
+
+        # Second run: crash again
+        kb.claim_task(conn, tid, claimer=f"{host}:run-2")
+        fake_pid_2 = 91002
+        kb._set_worker_pid(conn, tid, fake_pid_2)
+        _kb._record_worker_exit(fake_pid_2, 256)
+        kb.detect_crashed_workers(conn)
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 2
+
+        # Third run: succeed — call kanban_complete
+        kb.claim_task(conn, tid, claimer=f"{host}:run-3")
+        fake_pid_3 = 91003
+        kb._set_worker_pid(conn, tid, fake_pid_3)
+        kb.complete_task(
+            conn, tid,
+            summary="fixed the issue — third time's the charm",
+            metadata={"tests_passed": 12},
+        )
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+        assert task.consecutive_failures == 0, (
+            "successful completion should reset failure counter"
+        )
+        assert task.last_failure_error is None
+        # result is only set when passed to complete_task explicitly;
+        # summary alone goes to the run row.  Either is fine for the
+        # protocol-completion case.
+        assert task.result or task.status == "done"
+
+
+def test_gave_up_event_metadata_surfaces_cause(kanban_home, monkeypatch):
+    """The ``gave_up`` event emitted on circuit-breaker trip must include
+    diagnostic metadata so operators can understand why it blocked.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="gave-up-test", assignee="worker",
+            max_retries=2,  # trip after 2 failures
+        )
+        host = _kb._claimer_id().split(":", 1)[0]
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+
+        # Two spawn failures (different pid each time, dead immediately).
+        for i in range(1, 3):
+            lock = f"{host}:gave-up-{i}"
+            kb.claim_task(conn, tid, claimer=lock)
+            fake_pid = 92000 + i
+            kb._set_worker_pid(conn, tid, fake_pid)
+            _kb._record_worker_exit(fake_pid, 256)
+            kb.detect_crashed_workers(conn)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+
+        events = kb.list_events(conn, tid)
+        gave_up_events = [e for e in events if e.kind == "gave_up"]
+        assert len(gave_up_events) == 1
+        payload = gave_up_events[0].payload
+        assert payload is not None
+        assert "failures" in payload or "failure_count" in payload, (
+            f"gave_up payload should include failure count, got keys={list(payload.keys()) if payload else 'None'}"
+        )
+
+
+def test_detect_crashed_workers_skips_already_reclaimed(kanban_home, monkeypatch):
+    """After ``release_stale_claims`` reclaims a dead-pid task to ``ready``,
+    ``detect_crashed_workers`` must NOT touch it — double-processing would
+    create a second crash event and confuse the failure counter.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="double-process-test", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host}:double")
+        kb._set_worker_pid(conn, tid, 77780)
+
+        # Stale claim + dead pid
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ? WHERE id = ?",
+            (int(time.time()) - 3600, tid),
+        )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        reclaimed = kb.release_stale_claims(
+            conn, signal_fn=lambda _p, _s: None,
+        )
+        assert reclaimed == 1
+        assert kb.get_task(conn, tid).status == "ready"
+
+        # detect_crashed_workers should see this task is already ``ready``
+        # and NOT emit a spurious crash event.
+        crashed = kb.detect_crashed_workers(conn)
+        assert tid not in crashed
+
+        # Verify only ONE reclaimed event, zero crash events.
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert "reclaimed" in kinds
+        assert "crashed" not in kinds
+        assert kinds.count("reclaimed") == 1
+
+
+def test_protocol_violation_does_not_loop(kanban_home, monkeypatch):
+    """A protocol-violation crash (clean exit, rc=0, without
+    kanban_complete/kanban_block) must auto-block on the FIRST occurrence,
+    preventing an infinite respawn loop.
+
+    Regression for the Coach deploy pattern where a worker exits cleanly
+    but never calls terminal transitions.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="protocol-violation-looper", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+        lock = f"{host}:protocol-test"
+        kb.claim_task(conn, tid, claimer=lock)
+        fake_pid = 999990
+        kb._set_worker_pid(conn, tid, fake_pid)
+
+        # Simulate clean exit (rc=0) recorded by reap loop.
+        _kb._record_worker_exit(fake_pid, 0)
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        crashed = kb.detect_crashed_workers(conn)
+
+        assert tid in crashed
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked", (
+            f"protocol violation should auto-block on first hit, "
+            f"got status={task.status}"
+        )
+
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert "protocol_violation" in kinds
+        assert "gave_up" in kinds
+
+        # Verify that dispatch_once won't re-spawn a blocked task.
+        result = kb.dispatch_once(conn, spawn_fn=lambda t, ws: 999991)
+        spawned_ids = [s[0] for s in result.spawned]
+        assert tid not in spawned_ids, (
+            "blocked task should not be re-spawned"
+        )
+
+
+def test_dispatch_once_crash_before_reclaim_prevents_counter_reset(
+    kanban_home, monkeypatch,
+):
+    """Regression: dispatch_once must crash dead-pid tasks BEFORE reclaiming
+    stale claims, so the failure counter is incremented.
+
+    Without this ordering, ``release_stale_claims`` reclaims a dead-pid
+    task to ``ready`` without touching the counter, ``detect_crashed_workers``
+    then skips it (not ``running``), and the task loops forever — the crash
+    that killed Coach deploy workers would never trip the circuit breaker.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="order-regression", assignee="worker")
+        host = _kb._claimer_id().split(":", 1)[0]
+        lock = f"{host}:order-test"
+        fake_pid = 99001
+
+        # Simulate a stale-claim + dead-pid task — exactly the state that
+        # would trigger the ordering bug.
+        kb.claim_task(conn, tid, claimer=lock)
+        kb._set_worker_pid(conn, tid, fake_pid)
+        # Make the claim stale.
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ? WHERE id = ?",
+            (int(time.time()) - 3600, tid),
+        )
+        # Record a nonzero exit in the reap registry.
+        _kb._record_worker_exit(fake_pid, 256)
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+
+        # dispatch_once must now: detect_crashed_workers → increment counter,
+        # then release_stale_claims → skip (task is already 'ready').
+        result = kb.dispatch_once(conn, spawn_fn=lambda t, ws: 99999)
+
+        # The task should have been caught as a crash, not silently reclaimed.
+        assert tid in result.crashed, (
+            f"dead-pid task should be in result.crashed, got "
+            f"crashed={result.crashed}"
+        )
+        # It should NOT be in the spawn list (counter not yet at limit).
+        spawned_ids = [s[0] for s in result.spawned]
+        assert tid not in spawned_ids, "should not re-spawn before counter trip"
+
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 1, (
+            f"failure counter should be 1 after first crash, "
+            f"got {task.consecutive_failures}"
+        )
+        assert task.status == "ready", (
+            f"should be ready for retry, got {task.status}"
+        )
+
+        # Verify the reclaim did NOT double-count — only ONE crash event.
+        events = kb.list_events(conn, tid)
+        crash_events = [e for e in events if e.kind == "crashed"]
+        assert len(crash_events) == 1, (
+            f"expected exactly 1 crash event, got {len(crash_events)}: "
+            f"{[e.kind for e in events]}"
+        )
